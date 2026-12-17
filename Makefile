@@ -40,8 +40,15 @@ else ifeq ($(PLATFORM),metax)
     TEST_OBJ    	:= tester/tester_metax.o
 	STUDENT_SUFFIX  := maca
 	PLATFORM_DEFINE := -DPLATFORM_METAX
+else ifeq ($(PLATFORM),metax-cuda)
+    # CUDA source path on MetaX via cu-bridge nvcc (MACA warpSize = 64).
+    # tester_metax.o provides the MACA reference kernels; kernels.cu is still
+    # compiled through the CUDA bridge headers/runtime.
+    CC          	:= $(if $(CUDA_PATH),$(CUDA_PATH)/bin/nvcc,nvcc)
+    TEST_OBJ    	:= tester/tester_metax.o
+    PLATFORM_DEFINE := -DPLATFORM_NVIDIA -DPLATFORM_METAX
 else
-    $(error Unsupported PLATFORM '$(PLATFORM)' (expected: nvidia, iluvatar, moore, metax))
+    $(error Unsupported PLATFORM '$(PLATFORM)' (expected: nvidia, iluvatar, moore, metax, metax-cuda))
 endif
 
 # Executable name

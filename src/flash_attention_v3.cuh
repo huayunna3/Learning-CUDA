@@ -3,14 +3,15 @@
 #include "flash_attention_common.cuh"
 
 template <typename T, int BQ, int BK>
-__global__ __launch_bounds__(BQ * 32) void flash_attention_v3_kernel(
+__global__ __launch_bounds__(BQ * FLASH_WARP_SIZE) void flash_attention_v3_kernel(
     const T *__restrict__ q, const T *__restrict__ k,
     const T *__restrict__ v, T *__restrict__ o,
     int target_seq_len, int src_seq_len, int query_heads,
     int kv_heads, int head_dim, bool is_causal, float scale) {
-  constexpr int kThreads = BQ * 32;
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
+  constexpr int kWarp = FLASH_WARP_SIZE;
+  constexpr int kThreads = BQ * kWarp;
+  const int lane = threadIdx.x & (kWarp - 1);
+  const int warp = threadIdx.x / kWarp;
   const int q_idx = blockIdx.x * BQ + warp;
   const int hq = blockIdx.y;
   const int b = blockIdx.z;
@@ -51,7 +52,7 @@ __global__ __launch_bounds__(BQ * 32) void flash_attention_v3_kernel(
         ? min(src_seq_len, q_idx + 1)
         : src_seq_len;
     float local_max = -FLT_MAX;
-    for (int j = lane; j < row_key_end; j += 32) {
+    for (int j = lane; j < row_key_end; j += kWarp) {
       const size_t offset =
           (((size_t)b * src_seq_len + j) * kv_heads + hkv) * head_dim;
       float dot = 0.0f;
@@ -60,11 +61,11 @@ __global__ __launch_bounds__(BQ * 32) void flash_attention_v3_kernel(
       }
       local_max = fmaxf(local_max, dot * scale);
     }
-    for (int delta = 16; delta > 0; delta >>= 1) {
+    for (int delta = kWarp / 2; delta > 0; delta >>= 1) {
       local_max = fmaxf(local_max,
-                        __shfl_down_sync(0xffffffffu, local_max, delta));
+                        flash_shfl_down_sync(local_max, delta));
     }
-    row_max = __shfl_sync(0xffffffffu, local_max, 0);
+    row_max = flash_shfl_sync(local_max, 0);
   }
 
   for (int key_base = 0; key_base < block_key_end; key_base += BK) {
@@ -87,53 +88,53 @@ __global__ __launch_bounds__(BQ * 32) void flash_attention_v3_kernel(
       const int row_key_end = is_causal
           ? min(tile_end, q_idx + 1)
           : tile_end;
-        const int count = row_key_end - key_base;
-        if (count > 0) {
-          for (int jj = lane; jj < count; jj += 32) {
-            float dot = 0.0f;
-            for (int d = 0; d < head_dim; ++d) {
-              dot = fmaf(q_s[warp * head_dim + d],
-                         k_s[jj * stride + d], dot);
-            }
-            float exp_scale;
-            const float exp_value =
-                expf_parts(dot * scale - row_max, exp_scale);
-            p_val_s[warp * BK + jj] = exp_value;
-            p_scale_s[warp * BK + jj] = exp_scale;
+      const int count = row_key_end - key_base;
+      if (count > 0) {
+        for (int jj = lane; jj < count; jj += kWarp) {
+          float dot = 0.0f;
+          for (int d = 0; d < head_dim; ++d) {
+            dot = fmaf(q_s[warp * head_dim + d],
+                       k_s[jj * stride + d], dot);
           }
-          __syncwarp();
-          if (lane == 0) {
-            for (int jj = 0; jj < count; ++jj) {
-              row_sum = __fmaf_rn(p_val_s[warp * BK + jj],
-                                  p_scale_s[warp * BK + jj], row_sum);
-            }
-          }
-          __syncwarp();
+          float exp_scale;
+          const float exp_value =
+              expf_parts(dot * scale - row_max, exp_scale);
+          p_val_s[warp * BK + jj] = exp_value;
+          p_scale_s[warp * BK + jj] = exp_scale;
+        }
+        __syncwarp();
+        if (lane == 0) {
           for (int jj = 0; jj < count; ++jj) {
-            const float p =
-                p_val_s[warp * BK + jj] * p_scale_s[warp * BK + jj];
-            if (lane < head_dim) {
-              out0 = fmaf(p, v_s[jj * stride + lane], out0);
-            }
-            if (lane + 32 < head_dim) {
-              out1 = fmaf(p, v_s[jj * stride + lane + 32], out1);
-            }
+            row_sum = __fmaf_rn(p_val_s[warp * BK + jj],
+                                p_scale_s[warp * BK + jj], row_sum);
+          }
+        }
+        __syncwarp();
+        for (int jj = 0; jj < count; ++jj) {
+          const float p =
+              p_val_s[warp * BK + jj] * p_scale_s[warp * BK + jj];
+          if (lane < head_dim) {
+            out0 = fmaf(p, v_s[jj * stride + lane], out0);
+          }
+          if (lane + kWarp < head_dim) {
+            out1 = fmaf(p, v_s[jj * stride + lane + kWarp], out1);
           }
         }
       }
+    }
     __syncthreads();
   }
 
   if (q_idx < target_seq_len) {
-    const float inv_sum = 1.0f / __shfl_sync(0xffffffffu, row_sum, 0);
+    const float inv_sum = 1.0f / flash_shfl_sync(row_sum, 0);
     const size_t out_base =
         (((size_t)b * target_seq_len + q_idx) * query_heads + hq) *
         head_dim;
     if (lane < head_dim) {
       from_float(o[out_base + lane], out0 * inv_sum);
     }
-    if (lane + 32 < head_dim) {
-      from_float(o[out_base + lane + 32], out1 * inv_sum);
+    if (lane + kWarp < head_dim) {
+      from_float(o[out_base + lane + kWarp], out1 * inv_sum);
     }
   }
 }
@@ -146,13 +147,14 @@ static void launch_flash_v3(
     bool is_causal, cudaStream_t stream) {
   constexpr int BQ = 4;
   constexpr int BK = 32;
-  constexpr int threads = BQ * 32;
+  constexpr int threads = BQ * FLASH_WARP_SIZE;
   const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
   const size_t smem =
       (BQ * head_dim + 2 * BK * (head_dim + 1) + 2 * BQ * BK) * sizeof(float);
   const dim3 grid((target_seq_len + BQ - 1) / BQ,
                   query_heads, batch_size);
-  flash_attention_v3_kernel<T, BQ, BK><<<grid, threads, smem, stream>>>(
+  const int dynamic_smem = static_cast<int>(smem);
+  flash_attention_v3_kernel<T, BQ, BK><<<grid, threads, dynamic_smem, stream>>>(
       q, k, v, o, target_seq_len, src_seq_len, query_heads,
       kv_heads, head_dim, is_causal, scale);
 }
